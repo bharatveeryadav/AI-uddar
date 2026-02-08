@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <title>AI Udhaar Voice</title>
+  </head>
+
+  <body>
+    <h2>AI Udhaar Voice Test</h2>
+    <button id="rec">🎤 Speak</button>
+
+    <script type="module">
+      import { io } from "https://cdn.socket.io/4.7.5/socket.io.esm.min.js";
+
+      const socket = io("http://localhost:3000", {
+        transports: ["websocket"],
+      });
+
+      socket.on("connect", () => {
+        console.log("✅ Socket.IO connected", socket.id);
+      });
+
+      socket.on("disconnect", () => {
+        console.warn("⚠️ Socket.IO disconnected");
+      });
+
+      // 🔊 Play AI response
+      socket.on("audio-response", (payload) => {
+        const audioBuffer = new Uint8Array(payload.audio);
+        const blob = new Blob([audioBuffer], { type: "audio/wav" });
+        const url = URL.createObjectURL(blob);
+        new Audio(url).play();
+      });
+
+      const recBtn = document.getElementById("rec");
+
+      let recorder;
+      let chunks = [];
+      let recordingStart = 0;
+
+      async function init() {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        });
+
+        recorder = new MediaRecorder(stream, {
+          mimeType: "audio/webm;codecs=opus", // ✅ stable for Whisper
+        });
+
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) {
+            chunks.push(e.data);
+          }
+        };
+
+        recorder.onstop = async () => {
+          const duration = Date.now() - recordingStart;
+          const blob = new Blob(chunks, { type: "audio/webm" });
+
+          console.log("📦 Audio size:", blob.size, "duration:", duration);
+
+          // 🛡️ PRODUCTION GUARDS
+          if (duration < 1200) {
+            console.warn("❌ Too short, ignored");
+            chunks = [];
+            return;
+          }
+
+          if (blob.size < 5000) {
+            console.warn("❌ Audio too small, ignored");
+            chunks = [];
+            return;
+          }
+
+          const buffer = await blob.arrayBuffer();
+
+          // ✅ EVENT NAME UNCHANGED
+          socket.emit("audio", {
+            audio: Array.from(new Uint8Array(buffer)),
+            idempotencyKey: crypto.randomUUID(),
+          });
+
+          console.log("📤 Audio sent to backend");
+          chunks = [];
+        };
+      }
+
+      await init();
+
+      recBtn.onclick = () => {
+        if (recorder.state === "inactive") {
+          chunks = [];
+          recordingStart = Date.now();
+          recorder.start(); // no timeslice
+          recBtn.textContent = "⏹ Stop";
+          console.log("▶️ Recording started");
+        } else {
+          recorder.stop();
+          recBtn.textContent = "🎤 Speak";
+          console.log("⏹ Recording stopped");
+        }
+      };
+    </script>
+  </body>
+</html>
