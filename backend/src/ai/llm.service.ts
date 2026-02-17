@@ -6,6 +6,7 @@ export type IntentResult = {
   customerName?: string;
   amount?: number;
   confidence: number;
+  clarification?: string; // ✅ NEW (important)
 };
 
 @Injectable()
@@ -21,73 +22,61 @@ export class LLMService {
     this.client = new OpenAI({ apiKey });
   }
 
-  async extract(text: string): Promise<IntentResult> {
+  // ✅ UPDATED SIGNATURE
+  async extract(input: {
+    text: string;
+    lastCustomerId?: string | null;
+    shopId?: string | null;
+  }): Promise<IntentResult> {
     try {
       const res = await this.client.chat.completions.create({
         model: 'gpt-4o-mini',
-        temperature: 0,
+        temperature: 0.4,
         response_format: { type: 'json_object' },
         messages: [
           {
             role: 'system',
             content: `
-You are an intelligent assistant helping an Indian shopkeeper track udhaar (credit).
+You are an intelligent Indian shop assistant helping track udhaar (credit).
 
-You must UNDERSTAND natural, imperfect speech from Hindi, Hinglish, or English.
-Speech may be:
-- noisy
-- repetitive
-- grammatically incorrect
-- partially English + Hindi
-- include phrases like "not paid", "baaki", "reh gaya"
+Understand natural Hindi, Hinglish, and English.
+Speech may be noisy, mixed-language, or informal.
 
-Your job is to REASON about meaning — not keywords.
+IMPORTANT THINKING RULES:
+- REASON about meaning, do not keyword match
+- "not paid", "baaki", "reh gaya" ALWAYS means ADD_UDHAAR
+- PAYMENT only when money is clearly received
+- If customer or amount is unclear, ask clarification
 
---- INTENT RULES (IMPORTANT) ---
-
-1. ADD_UDHAAR means money is OWED by the customer.
-   Examples:
-   - "Ram ne 200 liye"
-   - "Ram ka 200 baaki hai"
-   - "Ram has not paid 200"
-   - "200 reh gaya Ram ka"
-   - "Ram owes 200"
-
-2. PAYMENT means customer PAID money.
-   Examples:
-   - "Ram ne 200 de diye"
-   - "Ram paid 200"
-   - "200 ka payment mila Ram se"
-
-3. If the sentence talks about money NOT being paid,
-   it is ALWAYS ADD_UDHAAR, NEVER PAYMENT.
-
-4. If customer name OR amount is unclear, return UNKNOWN.
-
---- OUTPUT FORMAT ---
-
-Return ONLY valid JSON in this exact schema:
+Return ONLY valid JSON in this format:
 
 {
   "intent": "ADD_UDHAAR | PAYMENT | UNKNOWN",
   "customerName": string | null,
   "amount": number | null,
-  "confidence": number
+  "confidence": number,
+  "clarification": string | null
 }
 
-Confidence rules:
-- 0.9+ → very clear
-- 0.7–0.89 → clear but noisy
-- <0.7 → uncertain
+Examples:
 
-DO NOT explain anything.
-DO NOT add extra text.
-ONLY JSON.
-`,
+"Ram ne paanch hazaar liye"
+→ { "intent":"ADD_UDHAAR","customerName":"Ram","amount":5000,"confidence":0.95 }
+
+"Usne thode paise diye"
+→ {
+  "intent":"UNKNOWN",
+  "confidence":0.6,
+  "clarification":"Kaun sa customer aur kitne rupaye?"
+}
+`
           },
           {
             role: 'user',
-            content: text,
+            content: `
+User said: "${input.text}"
+Last customer (if any): ${input.lastCustomerId ?? 'unknown'}
+`
           },
         ],
       });
@@ -119,6 +108,11 @@ ONLY JSON.
           typeof parsed.confidence === 'number'
             ? Math.min(Math.max(parsed.confidence, 0), 1)
             : 0,
+
+        clarification:
+          typeof parsed.clarification === 'string'
+            ? parsed.clarification
+            : undefined,
       };
     } catch (err: any) {
       this.logger.error('LLM extraction failed', err?.message);

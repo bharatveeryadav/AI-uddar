@@ -9,7 +9,7 @@
     <h2>AI Udhaar Voice Test</h2>
     <button id="rec">🎤 Speak</button>
 
-    <script type="module">
+    <!-- <script type="module">
       import { io } from "https://cdn.socket.io/4.7.5/socket.io.esm.min.js";
 
       const socket = io("http://localhost:3000", {
@@ -105,6 +105,53 @@
           console.log("⏹ Recording stopped");
         }
       };
-    </script>
-  </body>
-</html>
+    </script> -->
+
+<script type="module">
+  import { startRecording, stopRecording } from "./sendVoice.js";
+  import { io } from "https://cdn.socket.io/4.7.5/socket.io.esm.min.js";
+
+  const socket = io("http://localhost:3000", {
+    transports: ["websocket"],
+  });
+
+  socket.on("connect", () => {
+    console.log("✅ Connected:", socket.id);
+  });
+
+  socket.on("audio-response", (payload) => {
+    console.log("🔊 Voice reply received");
+
+    const audioBuffer = new Uint8Array(payload.audio);
+    const blob = new Blob([audioBuffer], { type: "audio/wav" });
+    const audio = new Audio(URL.createObjectURL(blob));
+    audio.play();
+  });
+
+  const recBtn = document.getElementById("rec");
+  let recording = false;
+
+  recBtn.onclick = async () => {
+    if (!recording) {
+      await startRecording();
+      recording = true;
+      recBtn.textContent = "⏹ Stop";
+    } else {
+      const buffer = await stopRecording();
+      recording = false;
+      recBtn.textContent = "🎤 Speak";
+
+      if (!buffer) {
+        console.warn("❌ No valid audio");
+        return;
+      }
+
+      socket.emit("audio", {
+        audio: Array.from(new Uint8Array(buffer)),
+        idempotencyKey: crypto.randomUUID(),
+      });
+
+      console.log("📤 Audio sent");
+    }
+  };
+</script>

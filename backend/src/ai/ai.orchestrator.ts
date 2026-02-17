@@ -5,17 +5,16 @@ import { TTSService } from './tts.service';
 import { TransactionService } from '../domain/transaction.service';
 import { CustomerService } from '../domain/customer.service';
 import { RedisService } from '../infra/redis.service';
-import { PostgresService } from '../infra/postgres.service';
 import { ShopService } from '../domain/shop.service';
 import { ConversationVoiceService } from './conversation-voice.service';
 import { generateSilence } from './audio-utils';
-
 
 export type IntentResult = {
   intent: 'ADD_UDHAAR' | 'PAYMENT' | 'UNKNOWN';
   customerName?: string;
   amount?: number;
   confidence: number;
+  clarification?: string; // ✅ FIX: allow LLM to ask questions
 };
 
 @Injectable()
@@ -45,55 +44,50 @@ export class AIOrchestrator {
 
       if (!context) {
         const shopId = await this.shopService.getDefaultShopId();
-        context = {
-          shopId,
-          last_customer_id: null,
-        };
+        context = { shopId, last_customer_id: null };
         await this.redis.set(sessionId, context);
       }
 
-      // 1️⃣ Speech → Text (STT)
+      // 1️⃣ STT
       const text = await this.stt.transcribe(audio);
       this.logger.log(`🎤 USER SAID (STT): "${text}"`);
-
 
       if (!text.trim()) {
         return this.tts.speak('Samajh nahi aaya, phir se boliye');
       }
 
-      // 2️⃣ Call LLM to dynamically extract intent
-      let intent: IntentResult | null = await this.llm.extract(text);
+      // 2️⃣ LLM — GPT-FIRST (NOT HARD-CODED)
+      const intent: IntentResult = await this.llm.extract({
+        text,
+        lastCustomerId: context.last_customer_id,
+        shopId: context.shopId,
+      }); // ✅ FIX: pass context
 
-      this.logger.log(
-  `🧠 LLM INTENT: ${JSON.stringify(intent)}`
-);
+      this.logger.log(`🧠 LLM INTENT: ${JSON.stringify(intent)}`);
 
-
-      // 3️⃣ Validation gate (ensure valid intent + amount)
-      if (
-        intent.intent === 'UNKNOWN' ||
-        !intent.customerName ||
-        !intent.amount
-      ) {
-        const unclear = [
-  'Thoda clear bolenge kya?',
-  'Samajh nahi aaya, ek baar phir boliye.',
-  'Aawaz thodi clear nahi thi.',
-];
-
-return this.tts.speak(
-  unclear[Math.floor(Math.random() * unclear.length)],
-);
-
+      // 3️⃣ HUMAN-LIKE UNKNOWN HANDLING
+      if (intent.intent === 'UNKNOWN') {
+        return this.tts.speak(
+          intent.clarification ??
+            'Kaun sa customer aur kitne rupaye? Thoda clear boliye',
+        );
       }
 
-      // 4️⃣ Resolve customer
+      // 4️⃣ Missing partial info → ask smartly
+      if (!intent.customerName || !intent.amount) {
+        return this.tts.speak(
+          intent.clarification ??
+            'Customer ka naam aur amount dono boliye',
+        );
+      }
+
+      // 5️⃣ Resolve customer
       const customer = await this.customers.findByName(
         context.shopId,
         intent.customerName,
       );
 
-      // 5️⃣ Write transaction to DB
+      // 6️⃣ Write DB
       await this.tx.record(
         context.shopId,
         customer.id,
@@ -102,30 +96,29 @@ return this.tts.speak(
         idempotencyKey,
       );
 
-      // 6️⃣ Update Redis context
+      // 7️⃣ Update context
       await this.redis.set(sessionId, {
         ...context,
         last_customer_id: customer.id,
       });
 
+      // 8️⃣ GPT-STYLE VOICE RESPONSE
       const plan = await this.voiceBrain.generateSpeechPlan({
-  intent: intent.intent,
-  customerName: intent.customerName,
-  amount: intent.amount,
-});
+        intent: intent.intent,
+        customerName: intent.customerName,
+        amount: intent.amount,
+      });
 
-const audioChunks: Buffer[] = [];
+      const audioChunks: Buffer[] = [];
 
-for (const seg of plan.segments) {
-  audioChunks.push(await this.tts.speak(seg.text));
+      for (const seg of plan.segments) {
+        audioChunks.push(await this.tts.speak(seg.text));
+        if (seg.pauseMs) {
+          audioChunks.push(generateSilence(seg.pauseMs));
+        }
+      }
 
-  if (seg.pauseMs) {
-    audioChunks.push(generateSilence(seg.pauseMs));
-  }
-}
-
-return Buffer.concat(audioChunks);
-
+      return Buffer.concat(audioChunks);
 
     } catch (err: unknown) {
       if (err instanceof Error) {
